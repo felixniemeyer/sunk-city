@@ -1,0 +1,174 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct Cell { vec4 image; vec4 dynamics; };
+
+layout(std430, binding = 0) readonly buffer Source { Cell cells[]; } source;
+layout(std430, binding = 1) writeonly buffer Destination { Cell cells[]; } destination;
+layout(std430, binding = 2) buffer Pyramid { Cell cells[]; } pyramid;
+layout(std430, binding = 3) readonly buffer Model {
+    uvec4 shape;
+    vec4 limits;
+    vec4 imageScale;
+    vec4 dynamicsScale;
+    vec4 taps[16];
+    float weight[];
+} model;
+struct Stamp { vec4 segment; vec4 colorRadius; vec4 geometry; };
+layout(std430, binding = 4) readonly buffer Frame {
+    vec4 time;
+    Stamp stamps[18];
+} frame;
+layout(push_constant) uniform Push { uvec2 size; uint mode; uint level; } pc;
+
+uint levelOffset(uint level) {
+    uint count = pc.size.x * pc.size.y;
+    uint offset = 0;
+    for (uint l = 0; l < level; ++l) {
+        offset += count;
+        count >>= 2;
+    }
+    return offset;
+}
+
+Cell lerpCell(Cell a, Cell b, float t) {
+    return Cell(mix(a.image, b.image, t), mix(a.dynamics, b.dynamics, t));
+}
+
+Cell readCell(ivec2 cell, ivec2 size, uint offset) {
+    // Divisible mip extents permit wrapping each integer tap independently.
+    ivec2 at = (cell % size + size) % size;
+    return pyramid.cells[offset + uint(at.y * size.x + at.x)];
+}
+
+Cell sampleMip(vec2 at, uint level) {
+    ivec2 size = ivec2(pc.size >> level);
+    uint offset = levelOffset(level);
+    vec2 coord = (at + 0.5) / float(1u << level) - 0.5;
+    ivec2 lo = ivec2(floor(coord));
+    vec2 t = fract(coord);
+    Cell a = lerpCell(readCell(lo, size, offset), readCell(lo + ivec2(1, 0), size, offset), t.x);
+    Cell b = lerpCell(readCell(lo + ivec2(0, 1), size, offset), readCell(lo + ivec2(1), size, offset), t.x);
+    return lerpCell(a, b, t.y);
+}
+
+float hash(vec2 p) {
+    vec3 n = fract(vec3(p.xyx) * 0.1031);
+    n += dot(n, n.yzx + 33.33);
+    return fract((n.x+n.y)*n.z);
+}
+
+Cell seed(vec2 uv) {
+    vec2 angle = uv * 6.2831853;
+    float a = sin(5. * angle.x + 2. * cos(2. * angle.y) + angle.y);
+    float b = cos(7. * angle.y - 2. * sin(3. * angle.x));
+    float c = a * b + 0.42 * cos(6. * angle.x + 4. * angle.y);
+    float ridge = exp(-16. * abs(c - 0.14));
+    float bed = 0.5 + 0.5 * sin(angle.x * 2. - angle.y);
+    vec3 low = mix(vec3(0.026, 0.033, 0.065), vec3(0.12, 0.047, 0.080), bed);
+    vec3 high = mix(vec3(0.24, 0.61, 0.49), vec3(0.78, 0.43, 0.24), bed);
+    vec3 color = mix(low, high, 0.65 * ridge);
+    color *= 0.90 + 0.15 * hash(uv * vec2(pc.size));
+    vec2 flow = 0.07 * vec2(sin(3. * angle.y), cos(3. * angle.x));
+    return Cell(vec4(color, 0.22 + 0.4 * ridge), vec4(flow, 0., 0.));
+}
+
+Cell paint(Cell inputCell, vec2 uv) {
+    for (int i = 0; i < int(frame.time.z); ++i) {
+        Stamp stamp = frame.stamps[i];
+        vec2 a = stamp.segment.xy;
+        vec2 b = stamp.segment.zw;
+        vec2 units = vec2(stamp.geometry.x, 1);
+        float radius = stamp.colorRadius.w;
+        vec2 middle = 0.5 * (a + b);
+        vec2 offset = uv - middle;
+        vec2 point = middle + offset - floor(offset + 0.5);
+        vec2 p = (point - a) * units;
+        vec2 segment = (b - a) * units;
+        float len2 = dot(segment, segment);
+        vec2 extent = vec2(radius);
+        if (any(lessThan(p, min(segment, vec2(0)) - extent)) ||
+            any(greaterThan(p, max(segment, vec2(0)) + extent))) continue;
+        float t = clamp(dot(p, segment) / max(len2, 1e-10), 0., 1.);
+        vec2 d = p - t * segment;
+        float distance2 = dot(d, d);
+        float rr = radius * radius;
+        if (stamp.geometry.w == 1.) {
+            if (abs(d.x) + abs(d.y) > radius) continue;
+        } else if (stamp.geometry.w == 2.) {
+            if (max(abs(d.x), abs(d.y)) > radius) continue;
+        } else if (distance2 > rr) {
+            continue;
+        }
+        float front = sqrt(max(1. - distance2 / rr, 0.));
+        inputCell.image = vec4(stamp.colorRadius.rgb,
+            clamp(stamp.geometry.y + front * stamp.geometry.z, 0., 1.));
+        inputCell.dynamics = vec4(0., 0., front, 0.);
+    }
+    return inputCell;
+}
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    uvec2 activeSize = pc.size >> pc.level;
+    if (any(greaterThanEqual(id, activeSize))) return;
+    uint index = id.y * activeSize.x + id.x;
+    vec2 at = vec2(id);
+    vec2 uv = (at + 0.5) / vec2(pc.size);
+    if (pc.mode == 0u) {
+        destination.cells[index] = seed(uv);
+        return;
+    }
+    if (pc.mode == 1u) {
+        pyramid.cells[index] = paint(source.cells[index], uv);
+        return;
+    }
+    if (pc.mode == 2u) {
+        uint offset = levelOffset(pc.level - 1u);
+        uint stride = activeSize.x * 2u;
+        uint a = offset + id.y * 2u * stride + id.x * 2u;
+        Cell row1 = lerpCell(pyramid.cells[a], pyramid.cells[a+1u], 0.5);
+        Cell row2 = lerpCell(pyramid.cells[a+stride], pyramid.cells[a+stride+1u], 0.5);
+        pyramid.cells[levelOffset(pc.level) + index] = lerpCell(row1, row2, 0.5);
+        return;
+    }
+
+    float tau = frame.time.x;
+    vec2 flow = pyramid.cells[index].dynamics.xy;
+    vec2 advected = at + flow * tau;
+    Cell center = sampleMip(advected, 0u);
+    Cell features[17];
+    features[0] = center;
+    for (uint i = 0; i < model.shape.x; ++i) {
+        vec4 tap = model.taps[i];
+        features[i+1u] = sampleMip(advected + tap.yz, uint(tap.x));
+    }
+
+    uint inputs = model.shape.y;
+    uint size = model.shape.z;
+    float hidden[32];
+    for (uint n = 0; n < size; ++n) {
+        float value = model.weight[inputs * size + n];
+        for (uint i = 0; i <= model.shape.x; ++i) {
+            uint w = n * inputs + i * 8u;
+            vec4 weightA = vec4(model.weight[w], model.weight[w+1u], model.weight[w+2u], model.weight[w+3u]);
+            vec4 weightB = vec4(model.weight[w+4u], model.weight[w+5u], model.weight[w+6u], model.weight[w+7u]);
+            value += dot(features[i].image, weightA) + dot(features[i].dynamics, weightB);
+        }
+        hidden[n] = max(value, 0.);
+    }
+
+    uint second = (inputs + 1u) * size;
+    float delta[8];
+    for (uint n = 0; n < 8u; ++n) {
+        float value = model.weight[second + size * 8u + n];
+        for (uint j = 0; j < size; ++j) value += hidden[j] * model.weight[second + n * size + j];
+        delta[n] = tanh(value) * tau;
+    }
+    vec4 image = center.image + model.imageScale * vec4(delta[0], delta[1], delta[2], delta[3]);
+    vec4 dynamics = center.dynamics + model.dynamicsScale * vec4(delta[4], delta[5], delta[6], delta[7]);
+    float maxFlow = model.limits.x;
+    destination.cells[index] = Cell(clamp(image, 0., 1.),
+        clamp(dynamics, vec4(-maxFlow, -maxFlow, -1., -1.), vec4(maxFlow, maxFlow, 1., 1.)));
+}

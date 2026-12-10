@@ -7,7 +7,7 @@ edition = "2024"
 anyhow = "1.0.104"
 ash = "0.38"
 ash-window = "0.13"
-av-controls = { git = "https://github.com/avonx2/av-controls", version = "0.1.0" }
+av-controls = { git = "https://github.com/avonx2/av-controls", rev = "971868db2b3545fcafffb26cd9ab985a06c82a90" }
 ctrlc = { version = "3", features = ["termination"] }
 glam = "0.30"
 half = "2.7.1"

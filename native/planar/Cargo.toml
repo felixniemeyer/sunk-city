@@ -1,0 +1,11 @@
+[package]
+name = "sunk-planar"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+ash = "0.38"
+bytemuck = "1.25"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
